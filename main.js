@@ -182,6 +182,7 @@ function initDB() {
     seedSettings.run('business_gstin', '');
     seedSettings.run('invoice_prefix', 'INV');
     seedSettings.run('currency', '₹');
+    seedSettings.run('print_silent', '0');
     seedSettings.run('anthropic_api_key', '');
     seedSettings.run('drive_folder_id', '');
 
@@ -414,6 +415,50 @@ ipcMain.handle('pdf-generate', async (_, invoiceId) => {
 
 ipcMain.handle('pdf-open', (_, pdfPath) => {
   if (fs.existsSync(pdfPath)) shell.openPath(pdfPath);
+});
+
+ipcMain.handle('pdf-print', async (_, payload) => {
+  try {
+    const pdfPath = typeof payload === 'string' ? payload : payload?.path;
+    if (!pdfPath || !fs.existsSync(pdfPath)) {
+      return { ok: false, error: 'PDF file not found' };
+    }
+
+    const savedSilent = (
+      db.prepare("SELECT value FROM settings WHERE key='print_silent'").get()?.value || '0'
+    );
+    const useSilent = typeof payload === 'object' && payload !== null && 'silent' in payload
+      ? Boolean(payload.silent)
+      : (savedSilent === '1' || savedSilent === 'true');
+
+    const win = new BrowserWindow({
+      show: false,
+      webPreferences: {
+        sandbox: true,
+      },
+    });
+
+    await win.loadURL(`file://${pdfPath.replace(/\\/g, '/')}`);
+
+    return await new Promise((resolve) => {
+      win.webContents.print(
+        {
+          silent: useSilent,
+          printBackground: true,
+        },
+        (success, failureReason) => {
+          try { win.close(); } catch {}
+          if (!success) {
+            resolve({ ok: false, error: failureReason || 'Print cancelled or failed' });
+            return;
+          }
+          resolve({ ok: true });
+        }
+      );
+    });
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
 });
 
 async function generatePDF(inv, items, biz, outPath) {
@@ -649,15 +694,33 @@ async function syncToDrive() {
   const folderId = folderIdRow?.value || 'root';
 
   const unsynced = db.prepare(
-    "SELECT * FROM invoices WHERE synced=0 AND pdf_path IS NOT NULL AND pdf_path != ''"
+    "SELECT * FROM invoices WHERE synced=0"
   ).all();
 
-  let synced = 0, failed = 0;
+  let synced = 0, failed = 0, missing = 0, generated = 0;
+  const total = unsynced.length;
   for (const inv of unsynced) {
     try {
-      if (!fs.existsSync(inv.pdf_path)) continue;
-      const fileStream = fs.createReadStream(inv.pdf_path);
-      const meta = { name: path.basename(inv.pdf_path), parents: [folderId] };
+      let pdfPath = inv.pdf_path;
+
+      // Auto-generate PDF for pending invoices that don't have one yet.
+      if (!pdfPath) {
+        const items = db.prepare('SELECT * FROM invoice_items WHERE invoice_id=?').all(inv.id);
+        const biz = Object.fromEntries(
+          db.prepare('SELECT key,value FROM settings').all().map(r => [r.key, r.value])
+        );
+        pdfPath = path.join(PDF_DIR, `${inv.invoice_no}.pdf`);
+        await generatePDF(inv, items, biz, pdfPath);
+        db.prepare('UPDATE invoices SET pdf_path=?, synced=0 WHERE id=?').run(pdfPath, inv.id);
+        generated++;
+      }
+
+      if (!fs.existsSync(pdfPath)) {
+        missing++;
+        continue;
+      }
+      const fileStream = fs.createReadStream(pdfPath);
+      const meta = { name: path.basename(pdfPath), parents: [folderId] };
 
       let res;
       if (inv.drive_file_id) {
@@ -679,9 +742,12 @@ async function syncToDrive() {
     } catch { failed++; }
   }
 
-  const log = { time: new Date().toISOString(), synced, failed };
+  const log = { time: new Date().toISOString(), total, generated, synced, failed, missing };
   fs.writeFileSync(SYNC_LOG, JSON.stringify(log, null, 2));
-  return { ok: true, synced, failed };
+  if (total === 0) {
+    return { ok: true, total, generated, synced, failed, missing, reason: 'No pending invoice PDFs to sync' };
+  }
+  return { ok: true, total, generated, synced, failed, missing };
 }
 
 ipcMain.handle('drive-get-auth-url', async () => {
@@ -771,6 +837,7 @@ ipcMain.handle('drive-revoke', () => {
 
 // ─── Connectivity Watcher ─────────────────────────────────────────────────────
 let wasOnline = false;
+let syncInProgress = false;
 function startConnectivityWatcher() {
   setInterval(async () => {
     const { net } = require('electron');
@@ -778,17 +845,26 @@ function startConnectivityWatcher() {
     if (online && !wasOnline) {
       wasOnline = true;
       mainWindow?.webContents.send('connectivity-change', { online: true });
-      const result = await syncToDrive();
-      if (result.ok && result.synced > 0) {
-        mainWindow?.webContents.send('sync-complete', result);
-        new Notification({
-          title: 'BillingPro — Drive Sync',
-          body: `✅ ${result.synced} invoice(s) synced to Google Drive`,
-        }).show();
-      }
     } else if (!online && wasOnline) {
       wasOnline = false;
       mainWindow?.webContents.send('connectivity-change', { online: false });
+    }
+
+    // Keep syncing periodically while online so newly generated invoices upload automatically.
+    if (online && !syncInProgress) {
+      syncInProgress = true;
+      try {
+        const result = await syncToDrive();
+        if (result.ok && result.synced > 0) {
+          mainWindow?.webContents.send('sync-complete', result);
+          new Notification({
+            title: 'BillingPro — Drive Sync',
+            body: `✅ ${result.synced} invoice(s) synced to Google Drive`,
+          }).show();
+        }
+      } finally {
+        syncInProgress = false;
+      }
     }
   }, 10000);
 }

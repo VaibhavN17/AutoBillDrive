@@ -192,6 +192,7 @@ window.filterInvoices = function() {
       <td><div class="td-actions">
         <button class="btn btn-sm btn-outline" onclick="navigate('new-invoice',{id:${i.id}})">Edit</button>
         <button class="btn btn-sm btn-outline" onclick="quickPDF(${i.id})">PDF</button>
+        <button class="btn btn-sm btn-outline" onclick="quickPrint(${i.id})">Print</button>
         <button class="btn btn-sm btn-danger" onclick="deleteInvoice(${i.id})">Del</button>
       </div></td>
     </tr>`).join('') : `<tr><td colspan="8">
@@ -215,6 +216,18 @@ window.quickPDF = async function(id) {
   const res = await window.api.generatePDF(id);
   if (res.ok) { window.api.openPDF(res.path); toast('PDF generated!', 'success'); }
   else toast('PDF error: ' + res.error, 'error');
+};
+
+window.quickPrint = async function(id) {
+  const res = await window.api.generatePDF(id);
+  if (!res.ok) {
+    toast('PDF error: ' + res.error, 'error');
+    return;
+  }
+  const silent = String(settings.print_silent) === '1' || String(settings.print_silent) === 'true';
+  const printRes = await window.api.printPDF(res.path, { silent });
+  if (printRes.ok) toast(silent ? 'Sent to default printer' : 'Print dialog opened', 'success');
+  else toast('Print error: ' + (printRes.error || 'Unknown error'), 'error');
 };
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -251,7 +264,8 @@ async function renderNewInvoice(container, id) {
       <div class="gap-8">
         ${editingInvoiceId ? `
           <button class="btn btn-outline" onclick="doAIReview()">🤖 AI Review</button>
-          <button class="btn btn-outline" onclick="doPDF()">📄 Generate PDF</button>` : ''}
+          <button class="btn btn-outline" onclick="doPDF()">📄 Generate PDF</button>
+          <button class="btn btn-outline" onclick="doPrint()">🖨️ Print</button>` : ''}
         <button class="btn btn-ghost" onclick="navigate('invoices')">Cancel</button>
         <button class="btn btn-primary" onclick="saveInvoice()">💾 Save Invoice</button>
       </div>
@@ -473,6 +487,19 @@ window.doPDF = async function() {
   const res = await window.api.generatePDF(editingInvoiceId);
   if (res.ok) { window.api.openPDF(res.path); toast('PDF opened!', 'success'); }
   else toast(res.error, 'error');
+};
+
+window.doPrint = async function() {
+  if (!editingInvoiceId) { toast('Save invoice first', 'error'); return; }
+  const res = await window.api.generatePDF(editingInvoiceId);
+  if (!res.ok) {
+    toast('PDF error: ' + res.error, 'error');
+    return;
+  }
+  const silent = String(settings.print_silent) === '1' || String(settings.print_silent) === 'true';
+  const printRes = await window.api.printPDF(res.path, { silent });
+  if (printRes.ok) toast(silent ? 'Sent to default printer' : 'Print dialog opened', 'success');
+  else toast('Print error: ' + (printRes.error || 'Unknown error'), 'error');
 };
 
 window.doAIReview = async function() {
@@ -723,6 +750,7 @@ async function renderDrive(container) {
               <div class="step-num">4</div>
               <div class="step-body">
                 <h4>Authorize BillingPro</h4>
+                <p>If browser shows "localhost refused to connect", copy that full URL and paste it in the code box.</p>
                 <button class="btn btn-primary btn-sm" style="margin-top:8px" onclick="startDriveAuth()">🔗 Open Auth URL</button>
               </div>
             </div>
@@ -776,11 +804,14 @@ window.startDriveAuth = async function() {
     // Fallback: show URL
     showModal('Authorize BillingPro', `
       <p style="font-size:13px;color:var(--text-muted);margin-bottom:12px">
-        Open this URL in your browser, authorize the app, then paste the code below:
+        Open this URL in your browser, authorize the app, then paste the code below.
+      </p>
+      <p style="font-size:12px;color:var(--text-muted);margin-bottom:12px">
+        If you are redirected to <strong>localhost</strong> and see "This site can't be reached", copy the full redirected URL from the browser address bar and paste it here.
       </p>
       <div class="code-block">${esc(res.url)}</div>
       <div class="form-row mt-16">
-        <input id="inlineAuthCode" placeholder="Paste auth code here" />
+        <input id="inlineAuthCode" placeholder="Paste auth code or full redirected URL" />
         <button class="btn btn-primary" onclick="submitInlineCode()">Submit</button>
       </div>`);
   } else toast(res.error || 'Could not start Drive authorization', 'error');
@@ -805,8 +836,19 @@ window.submitAuthCode = async function() {
 window.manualSync = async function() {
   toast('Syncing to Drive…', 'info');
   const res = await window.api.driveSyncNow();
-  if (res.ok) toast(`✅ Synced ${res.synced} file(s)`, 'success');
-  else toast(res.reason || 'Sync failed', 'error');
+  if (!res.ok) {
+    toast(res.reason || 'Sync failed', 'error');
+    navigate('drive');
+    return;
+  }
+
+  if ((res.total || 0) === 0) {
+    toast('No pending invoice PDFs to sync. Generate PDF first.', 'info');
+  } else if ((res.failed || 0) > 0 || (res.missing || 0) > 0) {
+    toast(`Synced ${res.synced}/${res.total}. Generated PDF: ${res.generated || 0}, Failed: ${res.failed || 0}, Missing PDF: ${res.missing || 0}`, 'info');
+  } else {
+    toast(`✅ Synced ${res.synced} file(s)${(res.generated || 0) ? ` (Generated ${res.generated} PDF)` : ''}`, 'success');
+  }
   navigate('drive');
 };
 
@@ -851,6 +893,12 @@ async function renderSettings(container) {
               <input id="sPrefix" value="${esc(settings.invoice_prefix||'INV')}" placeholder="INV" /></div>
             <div class="form-group"><label>Currency Symbol</label>
               <input id="sCurrency" value="${esc(settings.currency||'₹')}" placeholder="₹" /></div>
+            <div class="form-group">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                <input type="checkbox" id="sSilentPrint" ${String(settings.print_silent) === '1' || String(settings.print_silent) === 'true' ? 'checked' : ''} />
+                Silent print (default printer, no dialog)
+              </label>
+            </div>
             <div class="form-group"><label>Drive Folder ID <span class="text-muted">(optional)</span></label>
               <input id="sDriveFolder" value="${esc(settings.drive_folder_id||'')}" placeholder="Leave blank for root" /></div>
           </div>
@@ -877,6 +925,7 @@ window.saveSettings = async function() {
     business_gstin:   document.getElementById('sBizGstin')?.value || '',
     invoice_prefix:   document.getElementById('sPrefix')?.value || 'INV',
     currency:         document.getElementById('sCurrency')?.value || '₹',
+    print_silent:     document.getElementById('sSilentPrint')?.checked ? '1' : '0',
     drive_folder_id:  document.getElementById('sDriveFolder')?.value || '',
     anthropic_api_key:document.getElementById('sApiKey')?.value || '',
   };

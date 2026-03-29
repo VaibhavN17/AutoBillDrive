@@ -23,7 +23,8 @@
     "productName": "BillingPro",
     "win": {
       "target": "nsis",
-      "icon": "assets/icon.ico"
+      "icon": "assets/icon.ico",
+      "signAndEditExecutable": false
     },
     "files": [
       "main.js",

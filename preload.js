@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld('api', {
   // PDF
   generatePDF: (id) => ipcRenderer.invoke('pdf-generate', id),
   openPDF:     (p)  => ipcRenderer.invoke('pdf-open', p),
+  printPDF:    (p, options = {})  => ipcRenderer.invoke('pdf-print', { path: p, ...options }),
   openExternalUrl: (url) => ipcRenderer.invoke('open-external-url', url),
 
   // Google Drive
