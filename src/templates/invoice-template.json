@@ -1,0 +1,28 @@
+{
+  "invoice": {
+    "status": "unpaid",
+    "notes": "Payment due within 30 days. Thank you for your business.",
+    "dueDays": 30
+  },
+  "customer": {
+    "name": "",
+    "phone": "",
+    "email": "",
+    "address": "",
+    "gstin": ""
+  },
+  "businessInfo": {
+    "name": "More Vaibhav Enterprises",
+    "address": " at lakhkhandala taluka vaijapur",
+    "phone": "8010741843",
+    "email": "vaibhavm.eng@gmail.com",
+    "gstin": "21112007M1Z5A1"
+  },
+  "lineItemTemplate": {
+    "name": "",
+    "unit": "pcs",
+    "qty": 1,
+    "price": 0,
+    "tax_pct": 0
+  }
+}

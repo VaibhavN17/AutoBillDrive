@@ -764,13 +764,15 @@ window.uploadCreds = async function() {
   if (res.ok) {
     toast('Credentials uploaded!', 'success');
     document.getElementById('authStep')?.style?.removeProperty('display');
-  } else toast('Upload cancelled', 'info');
+  } else {
+    toast(res.error || 'Upload cancelled', 'error');
+  }
 };
 
 window.startDriveAuth = async function() {
   const res = await window.api.driveGetAuthUrl();
   if (res.ok) {
-    require('electron').shell?.openExternal?.(res.url);
+    await window.api.openExternalUrl(res.url);
     // Fallback: show URL
     showModal('Authorize BillingPro', `
       <p style="font-size:13px;color:var(--text-muted);margin-bottom:12px">
@@ -781,7 +783,7 @@ window.startDriveAuth = async function() {
         <input id="inlineAuthCode" placeholder="Paste auth code here" />
         <button class="btn btn-primary" onclick="submitInlineCode()">Submit</button>
       </div>`);
-  } else toast(res.error, 'error');
+  } else toast(res.error || 'Could not start Drive authorization', 'error');
 };
 
 window.submitInlineCode = async function() {

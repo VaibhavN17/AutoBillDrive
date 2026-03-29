@@ -1,0 +1,48 @@
+{
+  "labels": {
+    "invoiceTitle": "",
+    "billTo": "BILL TO",
+    "date": "DATE",
+    "dueDate": "DUE DATE",
+    "status": "STATUS",
+    "subtotal": "Subtotal",
+    "tax": "Tax",
+    "discount": "Discount",
+    "grandTotal": "GRAND TOTAL",
+    "notes": "NOTES"
+  },
+  "colors": {
+    "gold": "#D4AF37",
+    "dark": "#0f1117",
+    "grey": "#6b7280",
+    "tableHeaderBg": "#1f2937",
+    "tableHeaderText": "#d1d5db",
+    "rowStripe": "#f9fafb"
+  },
+  "layout": {
+    "headerHeight": 120,
+    "margin": 50,
+    "paper": "A4"
+  },
+  "businessInfo": {
+    "name": "More Vaibhav Enterprises",
+    "address": " at lakhkhandala taluka vaijapur",
+    "phone": "8010741843",
+    "email": "vaibhavm.eng@gmail.com",
+    "gstin": "21112007M1Z5A1"
+  },
+  "logo": {
+    "path": "assets/logo.png",
+    "x": 20,
+    "y": 16,
+    "width": 120,
+    "height": 80,
+    "fit": true,
+    "round": true
+  },
+  "footer": {
+    "message": "Thank you for your business!",
+    "includeBusinessInfo": true,
+    "separator": " | "
+  }
+}

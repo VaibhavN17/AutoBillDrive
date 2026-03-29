@@ -15,8 +15,94 @@ const CREDS_PATH = path.join(USER_DATA, 'drive-credentials.json');
 const TOKEN_PATH = path.join(USER_DATA, 'drive-token.json');
 const PDF_DIR   = path.join(USER_DATA, 'invoices');
 const SYNC_LOG  = path.join(USER_DATA, 'sync-log.json');
+const TEMPLATE_DIR = path.join(__dirname, 'src', 'templates');
+const INVOICE_TEMPLATE_PATH = path.join(TEMPLATE_DIR, 'invoice-template.json');
+const PDF_TEMPLATE_PATH = path.join(TEMPLATE_DIR, 'pdf-template.json');
 
 if (!fs.existsSync(PDF_DIR)) fs.mkdirSync(PDF_DIR, { recursive: true });
+
+function readJsonTemplate(filePath, fallback) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (err) {
+    console.warn('Template read failed:', filePath, err.message);
+    return fallback;
+  }
+}
+
+function getInvoiceTemplate() {
+  return readJsonTemplate(INVOICE_TEMPLATE_PATH, {
+    invoice: {
+      status: 'unpaid',
+      notes: 'Payment due within 30 days. Thank you for your business.',
+      dueDays: 30,
+    },
+    customer: {
+      name: '', phone: '', email: '', address: '', gstin: '',
+    },
+    businessInfo: {
+      name: '',
+      address: '',
+      phone: '',
+      email: '',
+      gstin: '',
+    },
+    lineItemTemplate: {
+      name: '', unit: 'pcs', qty: 1, price: 0, tax_pct: 0,
+    },
+  });
+}
+
+function getPdfTemplate() {
+  return readJsonTemplate(PDF_TEMPLATE_PATH, {
+    labels: {
+      invoiceTitle: 'INVOICE',
+      billTo: 'BILL TO',
+      date: 'DATE',
+      dueDate: 'DUE DATE',
+      status: 'STATUS',
+      subtotal: 'Subtotal',
+      tax: 'Tax',
+      discount: 'Discount',
+      grandTotal: 'GRAND TOTAL',
+      notes: 'NOTES',
+    },
+    colors: {
+      gold: '#D4AF37',
+      dark: '#0f1117',
+      grey: '#6b7280',
+      tableHeaderBg: '#1f2937',
+      tableHeaderText: '#d1d5db',
+      rowStripe: '#f9fafb',
+    },
+    layout: {
+      headerHeight: 120,
+      margin: 50,
+      paper: 'A4',
+    },
+    businessInfo: {
+      name: '',
+      address: '',
+      phone: '',
+      email: '',
+      gstin: '',
+    },
+    logo: {
+      path: '',
+      x: 50,
+      y: 24,
+      width: 48,
+      height: 48,
+      fit: true,
+    },
+    footer: {
+      message: 'Thank you for your business!',
+      includeBusinessInfo: true,
+      separator: ' | ',
+    },
+  });
+}
 
 // ─── SQLite Database ──────────────────────────────────────────────────────────
 let db;
@@ -163,6 +249,12 @@ ipcMain.handle('settings-save', (_, data) => {
   });
   saveMany(data);
   return { ok: true };
+});
+
+ipcMain.handle('templates-get', (_, name) => {
+  if (name === 'invoice') return getInvoiceTemplate();
+  if (name === 'pdf') return getPdfTemplate();
+  return null;
 });
 
 // ─── IPC: Materials ───────────────────────────────────────────────────────────
@@ -327,42 +419,128 @@ ipcMain.handle('pdf-open', (_, pdfPath) => {
 async function generatePDF(inv, items, biz, outPath) {
   return new Promise((resolve, reject) => {
     const PDFDocument = require('pdfkit');
-    const doc = new PDFDocument({ margin: 50, size: 'A4' });
+    const tpl = getPdfTemplate();
+    const invoiceTpl = getInvoiceTemplate();
+    const labels = tpl.labels || {};
+    const colors = tpl.colors || {};
+    const layout = tpl.layout || {};
+    const tplBiz = tpl.businessInfo || {};
+    const logo = tpl.logo || {};
+    const invoiceTplBiz = invoiceTpl.businessInfo || {};
+    const footer = tpl.footer || {};
+
+    const doc = new PDFDocument({ margin: layout.margin || 50, size: layout.paper || 'A4' });
     const stream = fs.createWriteStream(outPath);
     doc.pipe(stream);
 
     const currency = biz.currency || '₹';
-    const GOLD = '#D4AF37';
-    const DARK = '#0f1117';
-    const GREY = '#6b7280';
+    const GOLD = colors.gold || '#D4AF37';
+    const DARK = colors.dark || '#0f1117';
+    const GREY = colors.grey || '#6b7280';
+    const TABLE_HEADER_BG = colors.tableHeaderBg || '#1f2937';
+    const TABLE_HEADER_TEXT = colors.tableHeaderText || '#d1d5db';
+    const ROW_STRIPE = colors.rowStripe || '#f9fafb';
 
-    // Header background
-    doc.rect(0, 0, 595, 120).fill(DARK);
+    const businessName = tplBiz.name || invoiceTplBiz.name || biz.business_name || 'My Business';
+    const businessAddress = tplBiz.address || invoiceTplBiz.address || biz.business_address || '';
+    const businessPhone = tplBiz.phone || invoiceTplBiz.phone || biz.business_phone || '';
+    const businessEmail = tplBiz.email || invoiceTplBiz.email || biz.business_email || '';
+    const businessGstin = tplBiz.gstin || invoiceTplBiz.gstin || biz.business_gstin || '';
+
+    const bizParts = [];
+    if (businessName) bizParts.push(businessName);
+    if (businessAddress) bizParts.push(businessAddress);
+
+    const contactParts = [];
+    if (businessPhone) contactParts.push(`Phone: ${businessPhone}`);
+    if (businessEmail) contactParts.push(`Email: ${businessEmail}`);
+    if (businessGstin) contactParts.push(`GSTIN: ${businessGstin}`);
+
+    const sep = footer.separator || ' | ';
+    const footerBusinessLine = [...bizParts, ...contactParts].join(sep);
+
+    // Header background must be painted before logo/text.
+    doc.rect(0, 0, 595, layout.headerHeight || 120).fill(DARK);
+
+    const logoPath = (logo.path || '').trim();
+    const logoX = Number.isFinite(logo.x) ? logo.x : 50;
+    const logoY = Number.isFinite(logo.y) ? logo.y : 24;
+    const logoW = Number.isFinite(logo.width) ? logo.width : 48;
+    const logoH = Number.isFinite(logo.height) ? logo.height : 48;
+    const logoRound = logo.round !== false;
+    let logoRendered = false;
+
+    if (logoPath) {
+      try {
+        const candidates = [];
+        if (path.isAbsolute(logoPath)) {
+          candidates.push(logoPath);
+        } else {
+          candidates.push(path.resolve(__dirname, logoPath));
+          candidates.push(path.resolve(process.cwd(), logoPath));
+          candidates.push(path.resolve(__dirname, 'assets', logoPath));
+          candidates.push(path.resolve(process.cwd(), 'assets', logoPath));
+        }
+
+        const resolvedLogoPath = candidates.find(p => fs.existsSync(p));
+        if (resolvedLogoPath) {
+          const logoBuffer = fs.readFileSync(resolvedLogoPath);
+          const logoOpts = logo.fit === false
+            ? { width: logoW, height: logoH }
+            : { fit: [logoW, logoH], align: 'left', valign: 'center' };
+
+          if (logoRound) {
+            const radius = Math.min(logoW, logoH) / 2;
+            const cx = logoX + (logoW / 2);
+            const cy = logoY + (logoH / 2);
+            doc.save();
+            doc.circle(cx, cy, radius).clip();
+            doc.image(logoBuffer, logoX, logoY, logoOpts);
+            doc.restore();
+          } else {
+            doc.image(logoBuffer, logoX, logoY, logoOpts);
+          }
+
+          logoRendered = true;
+        } else {
+          console.warn('Logo file not found. Checked paths:', candidates);
+        }
+      } catch (err) {
+        console.warn('Logo render failed:', err.message);
+      }
+    }
+
+    const textStartX = logoRendered ? (logoX + logoW + 14) : 50;
 
     // Business name
     doc.fillColor(GOLD).fontSize(24).font('Helvetica-Bold')
-       .text(biz.business_name || 'My Business', 50, 30);
+       .text(businessName, textStartX, 30);
 
     // Business details
     doc.fillColor('#9ca3af').fontSize(9).font('Helvetica');
     let bLine = 58;
-    if (biz.business_address) { doc.text(biz.business_address, 50, bLine); bLine += 13; }
-    if (biz.business_phone)   { doc.text(`Phone: ${biz.business_phone}`, 50, bLine); bLine += 13; }
-    if (biz.business_email)   { doc.text(`Email: ${biz.business_email}`, 50, bLine); bLine += 13; }
-    if (biz.business_gstin)   { doc.text(`GSTIN: ${biz.business_gstin}`, 50, bLine); }
+    if (businessAddress) { doc.text(businessAddress, textStartX, bLine); bLine += 13; }
+    if (businessPhone)   { doc.text(`Phone: ${businessPhone}`, textStartX, bLine); bLine += 13; }
+    if (businessEmail)   { doc.text(`Email: ${businessEmail}`, textStartX, bLine); bLine += 13; }
+    if (businessGstin)   { doc.text(`GSTIN: ${businessGstin}`, textStartX, bLine); }
 
-    // Invoice label
-    doc.fillColor(GOLD).fontSize(28).font('Helvetica-Bold')
-       .text('INVOICE', 400, 35, { align: 'right', width: 145 });
+     // Invoice label (optional via template)
+     const invoiceTitle = (labels.invoiceTitle || '').trim();
+     if (invoiceTitle) {
+      doc.fillColor(GOLD).fontSize(28).font('Helvetica-Bold')
+        .text(invoiceTitle, 400, 35, { align: 'right', width: 145 });
+     }
     doc.fillColor('#fff').fontSize(10).font('Helvetica')
-       .text(`# ${inv.invoice_no}`, 400, 70, { align: 'right', width: 145 });
+       .text(`# ${inv.invoice_no}`, 400, invoiceTitle ? 70 : 50, { align: 'right', width: 145 });
 
     // Invoice meta box
     doc.moveDown(2);
     const metaY = 140;
     doc.fillColor(DARK).fontSize(9).font('Helvetica-Bold')
-       .text('BILL TO', 50, metaY).text('DATE', 300, metaY)
-       .text('DUE DATE', 400, metaY).text('STATUS', 490, metaY);
+       .text(labels.billTo || 'BILL TO', 50, metaY)
+       .text(labels.date || 'DATE', 300, metaY)
+       .text(labels.dueDate || 'DUE DATE', 400, metaY)
+       .text(labels.status || 'STATUS', 490, metaY);
 
     doc.fillColor('#1f2937').fontSize(9).font('Helvetica')
        .text(inv.customer_name, 50, metaY + 15)
@@ -374,8 +552,8 @@ async function generatePDF(inv, items, biz, outPath) {
 
     // Table header
     const tableTop = metaY + 55;
-    doc.rect(50, tableTop, 495, 22).fill('#1f2937');
-    doc.fillColor('#d1d5db').fontSize(9).font('Helvetica-Bold')
+    doc.rect(50, tableTop, 495, 22).fill(TABLE_HEADER_BG);
+    doc.fillColor(TABLE_HEADER_TEXT).fontSize(9).font('Helvetica-Bold')
        .text('ITEM', 58, tableTop + 6)
        .text('UNIT', 250, tableTop + 6)
        .text('QTY', 295, tableTop + 6)
@@ -386,7 +564,7 @@ async function generatePDF(inv, items, biz, outPath) {
     // Table rows
     let y = tableTop + 28;
     items.forEach((item, i) => {
-      if (i % 2 === 0) doc.rect(50, y - 4, 495, 20).fill('#f9fafb');
+      if (i % 2 === 0) doc.rect(50, y - 4, 495, 20).fill(ROW_STRIPE);
       doc.fillColor('#111827').font('Helvetica').fontSize(9)
          .text(item.name, 58, y, { width: 185 })
          .text(item.unit, 250, y)
@@ -402,32 +580,39 @@ async function generatePDF(inv, items, biz, outPath) {
     doc.moveTo(350, y).lineTo(545, y).strokeColor('#e5e7eb').lineWidth(0.5).stroke();
     y += 10;
     doc.fillColor(GREY).fontSize(9).font('Helvetica')
-       .text('Subtotal:', 360, y).fillColor('#111827')
+       .text(`${labels.subtotal || 'Subtotal'}:`, 360, y).fillColor('#111827')
        .text(`${currency}${parseFloat(inv.subtotal).toFixed(2)}`, 460, y, { width: 80, align: 'right' });
     y += 16;
-    doc.fillColor(GREY).text('Tax:', 360, y).fillColor('#111827')
+     doc.fillColor(GREY).text(`${labels.tax || 'Tax'}:`, 360, y).fillColor('#111827')
        .text(`${currency}${parseFloat(inv.tax_total).toFixed(2)}`, 460, y, { width: 80, align: 'right' });
     if (parseFloat(inv.discount) > 0) {
       y += 16;
-      doc.fillColor(GREY).text('Discount:', 360, y).fillColor('#dc2626')
+      doc.fillColor(GREY).text(`${labels.discount || 'Discount'}:`, 360, y).fillColor('#dc2626')
          .text(`-${currency}${parseFloat(inv.discount).toFixed(2)}`, 460, y, { width: 80, align: 'right' });
     }
     y += 18;
     doc.rect(350, y - 4, 195, 26).fill(DARK);
     doc.fillColor(GOLD).fontSize(11).font('Helvetica-Bold')
-       .text('GRAND TOTAL', 358, y + 2)
+       .text(labels.grandTotal || 'GRAND TOTAL', 358, y + 2)
        .text(`${currency}${parseFloat(inv.grand_total).toFixed(2)}`, 460, y + 2, { width: 80, align: 'right' });
 
     // Notes
     if (inv.notes) {
       y += 50;
-      doc.fillColor(GREY).fontSize(9).font('Helvetica-Bold').text('NOTES', 50, y);
+      doc.fillColor(GREY).fontSize(9).font('Helvetica-Bold').text(labels.notes || 'NOTES', 50, y);
       doc.fillColor('#374151').font('Helvetica').text(inv.notes, 50, y + 14, { width: 495 });
     }
 
-    // Footer
-    doc.fillColor('#9ca3af').fontSize(8)
-       .text('Thank you for your business!', 50, 780, { align: 'center', width: 495 });
+     // Footer
+     const footerY = 760;
+     doc.moveTo(50, footerY - 8).lineTo(545, footerY - 8).strokeColor('#e5e7eb').lineWidth(0.5).stroke();
+     doc.fillColor('#9ca3af').fontSize(8)
+       .text(footer.message || 'Thank you for your business!', 50, footerY, { align: 'center', width: 495 });
+
+     if (footer.includeBusinessInfo !== false && footerBusinessLine) {
+      doc.fillColor('#6b7280').fontSize(7)
+        .text(footerBusinessLine, 50, footerY + 12, { align: 'center', width: 495 });
+     }
 
     doc.end();
     stream.on('finish', resolve);
@@ -515,7 +700,19 @@ ipcMain.handle('drive-set-code', async (_, code) => {
   if (!driveAuth) return { ok: false };
   const { auth } = driveAuth;
   try {
-    const { tokens } = await auth.getToken(code);
+    // Accept either raw code or a pasted redirect URL containing ?code=
+    let authCode = (code || '').trim();
+    if (!authCode) return { ok: false, error: 'Authorization code is required' };
+    if (/^https?:\/\//i.test(authCode)) {
+      try {
+        const u = new URL(authCode);
+        authCode = u.searchParams.get('code') || authCode;
+      } catch {
+        // Keep original text if URL parsing fails.
+      }
+    }
+
+    const { tokens } = await auth.getToken(authCode);
     fs.writeFileSync(TOKEN_PATH, JSON.stringify(tokens));
     return { ok: true };
   } catch (e) {
@@ -533,8 +730,33 @@ ipcMain.handle('drive-upload-credentials', async () => {
     properties: ['openFile'],
   });
   if (!filePaths[0]) return { ok: false };
-  fs.copyFileSync(filePaths[0], CREDS_PATH);
-  return { ok: true };
+
+  try {
+    const raw = fs.readFileSync(filePaths[0], 'utf8');
+    const parsed = JSON.parse(raw);
+    const creds = parsed.installed || parsed.web || parsed;
+    if (!creds.client_id || !creds.client_secret) {
+      return {
+        ok: false,
+        error: 'Invalid credentials file. Use OAuth Client ID (Desktop app) JSON from Google Cloud Console.',
+      };
+    }
+
+    fs.writeFileSync(CREDS_PATH, JSON.stringify(parsed, null, 2));
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: `Credentials parse failed: ${e.message}` };
+  }
+});
+
+ipcMain.handle('open-external-url', async (_, url) => {
+  try {
+    if (!url) return { ok: false, error: 'URL is required' };
+    await shell.openExternal(url);
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
 });
 
 ipcMain.handle('drive-sync-log', () => {

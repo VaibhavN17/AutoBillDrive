@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('api', {
   // Settings
   getSettings:  ()   => ipcRenderer.invoke('settings-get-all'),
   saveSettings: (d)  => ipcRenderer.invoke('settings-save', d),
+  getTemplate:  (n)  => ipcRenderer.invoke('templates-get', n),
 
   // Materials
   listMaterials:   ()  => ipcRenderer.invoke('materials-list'),
@@ -34,6 +35,7 @@ contextBridge.exposeInMainWorld('api', {
   // PDF
   generatePDF: (id) => ipcRenderer.invoke('pdf-generate', id),
   openPDF:     (p)  => ipcRenderer.invoke('pdf-open', p),
+  openExternalUrl: (url) => ipcRenderer.invoke('open-external-url', url),
 
   // Google Drive
   driveGetAuthUrl:      ()    => ipcRenderer.invoke('drive-get-auth-url'),
