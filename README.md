@@ -74,6 +74,55 @@ No data leaves your device unless you connect Google Drive.
 
 ---
 
+## 📱 Android (Offline App)
+
+This repo now includes a mobile-compatible fallback API and Capacitor setup so you can package the same UI as an Android app.
+
+### What works on Android
+
+- Full offline app UI (dashboard, invoices, materials, customers, settings)
+- Local offline storage on device (WebView local storage)
+- Invoice print view generation (opens printable invoice page)
+
+### Desktop-only features (not in Android build)
+
+- Native SQLite database (`better-sqlite3`)
+- Google Drive sync workflow
+- Claude AI invoice review
+- Native PDF file generation via PDFKit
+
+### Build Android App
+
+Prerequisites:
+- Node.js 18+
+- Android Studio (SDK + emulator/device setup)
+
+Commands:
+
+```bash
+# 1) Install existing project deps
+npm install
+
+# 2) Install Capacitor tooling
+npm run android:install
+
+# 3) Create Android project (first time only)
+npm run android:add
+
+# 4) Sync web assets to Android project
+npm run android:sync
+
+# 5) Open in Android Studio
+npm run android:open
+```
+
+Then in Android Studio:
+1. Let Gradle sync finish.
+2. Build and run on emulator/device.
+3. For app updates, run `npm run android:sync` again before rebuilding.
+
+---
+
 ## 🛠 Tech Stack
 
 - **Electron** — Cross-platform desktop
