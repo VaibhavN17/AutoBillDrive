@@ -12,9 +12,24 @@ dist/
 out/
 release/
 build/
+Version/
+*.blockmap
+
+# Electron-builder metadata
+builder-debug.yml
+builder-effective-config.yaml
 
 # Electron cache/user data
 *.asar
+
+# Local app runtime data (if copied into project during debugging)
+billing.db
+billing.db-shm
+billing.db-wal
+drive-credentials.json
+drive-token.json
+sync-log.json
+whatsapp-auth/
 
 # Environment files
 .env
@@ -26,6 +41,10 @@ build/
 Thumbs.db
 .vscode/
 .idea/
+
+# Android local files
+android/local.properties
+android/.gradle/
 
 # Temporary files
 *.tmp

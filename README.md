@@ -10,6 +10,8 @@ A professional offline-first billing/invoice application built with Electron.js.
 - **Customer Management** — Store customer details for fast invoicing
 - **PDF Generation** — Beautiful, professional PDF invoices (auto-saved locally)
 - **Google Drive Auto-Sync** — When internet reconnects, PDFs auto-upload to Drive
+- **WhatsApp Invoice Send** — Send invoice PDFs directly to customer WhatsApp
+- **Excel Import/Export** — Import customers/materials and export invoices using Excel
 - **AI Invoice Review** — Claude AI reviews your invoices for completeness and suggestions
 - **Dashboard** — Overview stats: revenue, paid/unpaid totals
 
@@ -51,6 +53,55 @@ npm run build
 7. Click **Open Auth URL** → authorize in browser → paste the code back
 
 After setup, invoices are automatically synced whenever you're online!
+
+---
+
+## 💬 WhatsApp Invoice Setup
+
+1. Make sure Google Chrome or Microsoft Edge is installed on Windows.
+2. Start BillingPro.
+3. Open an invoice list or invoice edit page and click **WhatsApp**.
+4. Scan the QR code using WhatsApp mobile:
+	- Linked devices -> Link a device
+5. Send invoice.
+
+Behavior:
+- If the customer number is not on WhatsApp, BillingPro shows a popup.
+- If phone number is missing/invalid, BillingPro shows a validation popup.
+- Invoice list tracks WhatsApp status: `Pending`, `Sent`, `No WhatsApp`, `Failed`.
+
+Phone format:
+- Save phone with country code, e.g. `919876543210`.
+
+---
+
+## 📊 Excel Import/Export
+
+Library used:
+- `xlsx` (SheetJS)
+
+Available actions:
+- Customers page -> **Import Excel**
+- Materials page -> **Import Excel**
+- Invoices page -> **Export Excel**
+
+Accepted customer columns (header names can vary):
+- `name` (required)
+- `phone`
+- `email`
+- `address`
+- `gstin`
+
+Accepted material columns:
+- `name` (required)
+- `unit`
+- `price`
+- `tax` / `tax_pct`
+
+Notes:
+- First sheet is used for import.
+- Rows without required `name` are skipped.
+- Invoice export includes totals, status, WhatsApp status, and sync state.
 
 ---
 

@@ -12,6 +12,7 @@ let materials = [];
 let customers = [];
 let invoiceItems = [];
 let editingInvoiceId = null;
+let waModalOpen = false;
 
 /* ── Init ───────────────────────────────────────────────────────────────── */
 window.addEventListener('DOMContentLoaded', async () => {
@@ -27,6 +28,9 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
   window.api.onSyncComplete(({ synced }) => {
     toast(`☁️ ${synced} invoice(s) synced to Drive`, 'info');
+  });
+  window.api.onWhatsAppStatus(() => {
+    if (waModalOpen) refreshWhatsAppSetup();
   });
 });
 
@@ -57,6 +61,7 @@ function navigate(page, data = {}) {
     'dashboard':   renderDashboard,
     'new-invoice': () => renderNewInvoice(data.id),
     'invoices':    renderInvoices,
+    'whatsapp':    renderWhatsApp,
     'materials':   renderMaterials,
     'customers':   renderCustomers,
     'drive':       renderDrive,
@@ -142,7 +147,10 @@ async function renderInvoices(container) {
     <div class="page-header">
       <div><div class="page-title">Invoices</div>
       <div class="page-subtitle">${all.length} invoice(s) total</div></div>
-      <button class="btn btn-primary" onclick="navigate('new-invoice')">+ New Invoice</button>
+      <div class="gap-8">
+        <button class="btn btn-outline" onclick="exportInvoicesExcel()">Export Excel</button>
+        <button class="btn btn-primary" onclick="navigate('new-invoice')">+ New Invoice</button>
+      </div>
     </div>
     <div class="toolbar">
       <div class="search-input"><input id="invSearch" placeholder="Search invoices…" oninput="filterInvoices()" /></div>
@@ -288,6 +296,10 @@ async function renderNewInvoice(container, id) {
               <input id="custName" value="${esc(inv?.customer_name||'')}" placeholder="Enter name" />
             </div>
             <div class="form-group">
+              <label>Customer Phone (with country code)</label>
+              <input id="custPhone" value="${esc(inv?.customer_phone||'')}" placeholder="e.g. 919876543210" />
+            </div>
+            <div class="form-group">
               <label>Invoice Date</label>
               <input type="date" id="invDate" value="${inv?.date||today}" />
             </div>
@@ -328,6 +340,7 @@ async function renderNewInvoice(container, id) {
             <div id="itemsBody"></div>
           </div>
           <button class="btn btn-ghost btn-sm mt-16" onclick="addItem()">+ Add row</button>
+          <p class="text-muted" style="font-size:12px;margin-top:10px">Tip: Add items quickly from Materials on the right.</p>
         </div>
       </div>
 
@@ -344,14 +357,12 @@ async function renderNewInvoice(container, id) {
         <!-- Material quick-add -->
         <div class="card mt-16">
           <div class="card-title">Add from Materials</div>
+          <div class="search-input" style="max-width:none;margin-bottom:10px">
+            <input id="matSearch" placeholder="Search materials..." oninput="filterMaterialQuickAdd()" />
+          </div>
           <div style="display:flex;flex-direction:column;gap:8px" id="matList">
-            ${materials.slice(0,10).map(m => `
-              <button class="btn btn-ghost" style="justify-content:space-between;font-size:12px;padding:7px 10px;border:1px solid var(--border);border-radius:7px"
-                onclick="addMaterial(${m.id})">
-                <span>${esc(m.name)}</span>
-                <span class="text-gold">${cur}${fmt(m.price)}/${m.unit}</span>
-              </button>`).join('')}
-            ${materials.length===0?'<span class="text-muted" style="font-size:12px">No materials yet</span>':''}
+            ${materials.length===0 ? `<span class="text-muted" style="font-size:12px">No materials yet. Add materials first.</span>
+            <button class="btn btn-outline btn-sm" onclick="navigate('materials')">Go to Materials</button>` : ''}
           </div>
         </div>
       </div>
@@ -360,14 +371,17 @@ async function renderNewInvoice(container, id) {
   // Render existing items
   invoiceItems.forEach(() => {}); // items already in array
   renderItems();
-  if (invoiceItems.length === 0) addItem();
+  renderMaterialQuickAdd();
   recalcTotals();
 }
 
 window.onCustSelect = function() {
   const id = parseInt(document.getElementById('custSelect').value);
   const c = customers.find(x => x.id === id);
-  if (c) document.getElementById('custName').value = c.name;
+  if (c) {
+    document.getElementById('custName').value = c.name;
+    document.getElementById('custPhone').value = c.phone || '';
+  }
 };
 
 window.addItem = function(mat = null) {
@@ -390,9 +404,46 @@ window.addMaterial = function(id) {
   if (mat) addItem(mat);
 };
 
+window.filterMaterialQuickAdd = function() {
+  renderMaterialQuickAdd();
+};
+
+function renderMaterialQuickAdd() {
+  const list = document.getElementById('matList');
+  if (!list) return;
+
+  if (materials.length === 0) {
+    list.innerHTML = `<span class="text-muted" style="font-size:12px">No materials yet. Add materials first.</span>
+      <button class="btn btn-outline btn-sm" onclick="navigate('materials')">Go to Materials</button>`;
+    return;
+  }
+
+  const q = (document.getElementById('matSearch')?.value || '').trim().toLowerCase();
+  const cur = settings.currency || '₹';
+  const filtered = materials.filter(m => !q || m.name.toLowerCase().includes(q));
+
+  if (!filtered.length) {
+    list.innerHTML = '<span class="text-muted" style="font-size:12px">No materials found for this search.</span>';
+    return;
+  }
+
+  list.innerHTML = filtered.slice(0, 20).map(m => `
+    <button class="btn btn-ghost" style="justify-content:space-between;font-size:12px;padding:7px 10px;border:1px solid var(--border);border-radius:7px"
+      onclick="addMaterial(${m.id})">
+      <span>${esc(m.name)}</span>
+      <span class="text-gold">${cur}${fmt(m.price)}/${m.unit}</span>
+    </button>`).join('');
+}
+
 function renderItems() {
   const body = document.getElementById('itemsBody');
   if (!body) return;
+  if (invoiceItems.length === 0) {
+    body.innerHTML = `<div class="empty-state" style="padding:20px 10px">
+      <p>No item added yet. Use <strong>Add from Materials</strong> or click <strong>+ Add Item</strong>.</p>
+    </div>`;
+    return;
+  }
   body.innerHTML = invoiceItems.map((it, i) => `
     <div class="item-row" id="irow${i}">
       <div><input value="${esc(it.name)}" placeholder="Item description"
@@ -467,6 +518,7 @@ window.saveInvoice = async function() {
     id:            editingInvoiceId,
     customer_id:   parseInt(document.getElementById('custSelect')?.value) || null,
     customer_name: custName,
+    customer_phone: document.getElementById('custPhone')?.value.trim() || '',
     date:          document.getElementById('invDate')?.value,
     due_date:      document.getElementById('invDue')?.value,
     subtotal, tax_total: taxTotal, discount, grand_total: grand,
@@ -502,6 +554,179 @@ window.doPrint = async function() {
   else toast('Print error: ' + (printRes.error || 'Unknown error'), 'error');
 };
 
+/* ══════════════════════════════════════════════════════════════════════════
+   WHATSAPP
+══════════════════════════════════════════════════════════════════════════ */
+async function renderWhatsApp(container) {
+  const [all, waStatus] = await Promise.all([
+    window.api.listInvoices(),
+    window.api.getWhatsAppStatus(),
+  ]);
+
+  container.innerHTML = `
+    <div class="page-header">
+      <div>
+        <div class="page-title">WhatsApp Delivery</div>
+        <div class="page-subtitle">Send invoice PDFs from one dedicated section</div>
+      </div>
+      <div class="gap-8">
+        <button class="btn btn-outline" onclick="openWhatsAppSetup()">Connect WhatsApp</button>
+        <button class="btn btn-primary" onclick="refreshWhatsAppPage()">Refresh</button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px">
+      <div class="total-row">
+        <span class="text-muted">Connection Status</span>
+        <span class="${waStatus.ready ? 'text-green' : 'text-amber'}" style="font-weight:600">${waStatus.ready ? 'Connected' : 'Not connected'}</span>
+      </div>
+      ${waStatus.error ? `<div style="font-size:12px;color:var(--red);margin-top:8px">${esc(waStatus.error)}</div>` : ''}
+    </div>
+
+    <div class="toolbar">
+      <div class="search-input"><input id="waSearch" placeholder="Search invoice/customer..." oninput="filterWhatsAppInvoices()" /></div>
+      <select id="waStatusFilter" onchange="filterWhatsAppInvoices()" style="width:auto">
+        <option value="">All WhatsApp Status</option>
+        <option value="pending">Pending</option>
+        <option value="sent">Sent</option>
+        <option value="not_on_whatsapp">No WhatsApp</option>
+        <option value="failed">Failed</option>
+      </select>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr>
+          <th>Invoice #</th><th>Customer</th><th>Phone</th><th>Amount</th><th>WhatsApp</th><th>Actions</th>
+        </tr></thead>
+        <tbody id="waBody"></tbody>
+      </table>
+    </div>`;
+
+  window._waInvoices = all;
+  window._filterWaInvoices = () => {
+    const q = document.getElementById('waSearch')?.value.toLowerCase() || '';
+    const s = document.getElementById('waStatusFilter')?.value || '';
+    return all.filter(i =>
+      (!q || i.invoice_no.toLowerCase().includes(q) || i.customer_name.toLowerCase().includes(q) || (i.customer_phone || '').toLowerCase().includes(q)) &&
+      (!s || (i.whatsapp_status || 'pending') === s)
+    );
+  };
+
+  filterWhatsAppInvoices();
+}
+
+window.refreshWhatsAppPage = function() {
+  navigate('whatsapp');
+};
+
+window.filterWhatsAppInvoices = function() {
+  const cur = settings.currency || '₹';
+  const filtered = window._filterWaInvoices?.() || [];
+  const tbody = document.getElementById('waBody');
+  if (!tbody) return;
+
+  tbody.innerHTML = filtered.length ? filtered.map(i => `
+    <tr>
+      <td class="text-gold">${esc(i.invoice_no)}</td>
+      <td>${esc(i.customer_name)}</td>
+      <td>${esc(i.customer_phone || '-')}</td>
+      <td>${cur}${fmt(i.grand_total)}</td>
+      <td>${waStatusBadge(i.whatsapp_status)}</td>
+      <td>
+        <div class="td-actions">
+          <button class="btn btn-sm btn-outline" onclick="navigate('new-invoice',{id:${i.id}})">Edit</button>
+          <button class="btn btn-sm btn-success" onclick="sendWhatsAppInvoice(${i.id})">Send</button>
+        </div>
+      </td>
+    </tr>
+  `).join('') : `<tr><td colspan="6"><div class="empty-state"><h3>No invoices found</h3><p>Create invoices first, then send from here.</p></div></td></tr>`;
+};
+
+window.openWhatsAppSetup = async function() {
+  waModalOpen = true;
+  showModal('Connect WhatsApp', `
+    <div id="waSetupBox" style="display:flex;flex-direction:column;gap:12px">
+      <div class="ai-loading"><div class="spinner"></div><span>Preparing WhatsApp session…</span></div>
+    </div>
+    <div class="modal-footer" style="padding:0;margin-top:12px;border:none;justify-content:flex-end">
+      <button class="btn btn-outline" onclick="refreshWhatsAppSetup()">Refresh</button>
+      <button class="btn btn-primary" onclick="closeModal()">Close</button>
+    </div>
+  `);
+
+  await window.api.connectWhatsApp();
+  await refreshWhatsAppSetup();
+};
+
+window.refreshWhatsAppSetup = async function() {
+  const box = document.getElementById('waSetupBox');
+  if (!box) return;
+
+  const status = await window.api.getWhatsAppStatus();
+  if (status.ready) {
+    box.innerHTML = `
+      <div class="text-green" style="font-weight:600">WhatsApp connected</div>
+      <p class="text-muted" style="font-size:12px">You can now send invoice PDFs from the invoice list or invoice editor.</p>
+    `;
+    return;
+  }
+
+  if (status.state === 'error') {
+    box.innerHTML = `
+      <div class="text-red" style="font-weight:600">Connection error</div>
+      <p class="text-muted" style="font-size:12px">${esc(status.error || 'Unable to initialize WhatsApp')}</p>
+    `;
+    return;
+  }
+
+  const qr = await window.api.getWhatsAppQr();
+  if (qr?.qrDataUrl) {
+    box.innerHTML = `
+      <p style="font-size:13px">Scan this QR with WhatsApp on your phone:</p>
+      <img src="${qr.qrDataUrl}" alt="WhatsApp QR" style="width:220px;height:220px;align-self:center;border-radius:8px;border:1px solid var(--border);background:#fff;padding:8px" />
+      <p class="text-muted" style="font-size:12px">WhatsApp mobile: Linked devices -> Link a device</p>
+    `;
+    return;
+  }
+
+  box.innerHTML = `<div class="ai-loading"><div class="spinner"></div><span>Waiting for QR code…</span></div>`;
+};
+
+window.sendWhatsAppInvoice = async function(id) {
+  const result = await window.api.sendInvoiceWhatsApp(id);
+
+  if (result.ok) {
+    toast('Invoice sent via WhatsApp', 'success');
+    if (document.getElementById('waBody')) navigate('whatsapp');
+    return;
+  }
+
+  if (result.code === 'not_on_whatsapp') {
+    alert('Customer is not using WhatsApp.');
+    navigate('whatsapp');
+    return;
+  }
+
+  if (result.code === 'not_ready') {
+    toast('Connect WhatsApp first', 'info');
+    await openWhatsAppSetup();
+    return;
+  }
+
+  if (result.code === 'no_phone') {
+    alert('Customer phone number is missing on this invoice.');
+    return;
+  }
+
+  if (result.code === 'invalid_phone') {
+    alert('Customer phone is invalid. India (+91) is default, so 10-digit mobile numbers are accepted.');
+    return;
+  }
+
+  toast(result.error || 'Failed to send WhatsApp message', 'error');
+};
+
 window.doAIReview = async function() {
   if (!editingInvoiceId) { toast('Save invoice first', 'error'); return; }
   showModal('🤖 AI Invoice Review', `
@@ -527,7 +752,10 @@ async function renderMaterials(container) {
     <div class="page-header">
       <div><div class="page-title">Materials & Products</div>
       <div class="page-subtitle">${materials.length} item(s)</div></div>
-      <button class="btn btn-primary" onclick="openMaterialModal()">+ Add Material</button>
+      <div class="gap-8">
+        <button class="btn btn-outline" onclick="importMaterialsExcel()">Import Excel</button>
+        <button class="btn btn-primary" onclick="openMaterialModal()">+ Add Material</button>
+      </div>
     </div>
     <div class="table-wrap">
       <table>
@@ -598,6 +826,17 @@ window.delMaterial = async function(id) {
   navigate('materials');
 };
 
+window.importMaterialsExcel = async function() {
+  const res = await window.api.importMaterialsExcel();
+  if (res?.cancelled) return;
+  if (!res?.ok) {
+    toast(res?.error || 'Material import failed', 'error');
+    return;
+  }
+  toast(`Imported ${res.imported} material(s)${res.skipped ? `, skipped ${res.skipped}` : ''}`, 'success');
+  navigate('materials');
+};
+
 /* ══════════════════════════════════════════════════════════════════════════
    CUSTOMERS
 ══════════════════════════════════════════════════════════════════════════ */
@@ -607,7 +846,10 @@ async function renderCustomers(container) {
     <div class="page-header">
       <div><div class="page-title">Customers</div>
       <div class="page-subtitle">${customers.length} customer(s)</div></div>
-      <button class="btn btn-primary" onclick="openCustomerModal()">+ Add Customer</button>
+      <div class="gap-8">
+        <button class="btn btn-outline" onclick="importCustomersExcel()">Import Excel</button>
+        <button class="btn btn-primary" onclick="openCustomerModal()">+ Add Customer</button>
+      </div>
     </div>
     <div class="table-wrap">
       <table>
@@ -677,6 +919,27 @@ window.delCustomer = async function(id) {
   customers = await window.api.listCustomers();
   toast('Customer deleted', 'success');
   navigate('customers');
+};
+
+window.importCustomersExcel = async function() {
+  const res = await window.api.importCustomersExcel();
+  if (res?.cancelled) return;
+  if (!res?.ok) {
+    toast(res?.error || 'Customer import failed', 'error');
+    return;
+  }
+  toast(`Imported ${res.imported} customer(s)${res.skipped ? `, skipped ${res.skipped}` : ''}`, 'success');
+  navigate('customers');
+};
+
+window.exportInvoicesExcel = async function() {
+  const res = await window.api.exportInvoicesExcel();
+  if (res?.cancelled) return;
+  if (!res?.ok) {
+    toast(res?.error || 'Invoice export failed', 'error');
+    return;
+  }
+  toast(`Exported ${res.count} invoice(s) to Excel`, 'success');
 };
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -845,7 +1108,8 @@ window.manualSync = async function() {
   if ((res.total || 0) === 0) {
     toast('No pending invoice PDFs to sync. Generate PDF first.', 'info');
   } else if ((res.failed || 0) > 0 || (res.missing || 0) > 0) {
-    toast(`Synced ${res.synced}/${res.total}. Generated PDF: ${res.generated || 0}, Failed: ${res.failed || 0}, Missing PDF: ${res.missing || 0}`, 'info');
+    const reason = res.firstError ? ` | First error (${res.firstErrorInvoice || 'invoice'}): ${res.firstError}` : '';
+    toast(`Synced ${res.synced}/${res.total}. Generated PDF: ${res.generated || 0}, Failed: ${res.failed || 0}, Missing PDF: ${res.missing || 0}${reason}`, 'info');
   } else {
     toast(`✅ Synced ${res.synced} file(s)${(res.generated || 0) ? ` (Generated ${res.generated} PDF)` : ''}`, 'success');
   }
@@ -935,6 +1199,17 @@ window.saveSettings = async function() {
 };
 
 /* ── Helpers ────────────────────────────────────────────────────────────── */
+function waStatusBadge(status) {
+  const map = {
+    sent: { cls: 'badge-synced', label: 'Sent' },
+    not_on_whatsapp: { cls: 'badge-unpaid', label: 'No WhatsApp' },
+    failed: { cls: 'badge-cancelled', label: 'Failed' },
+    pending: { cls: 'badge-unpaid', label: 'Pending' },
+  };
+  const cfg = map[status] || map.pending;
+  return `<span class="badge ${cfg.cls}">${cfg.label}</span>`;
+}
+
 function fmt(n) {
   const num = parseFloat(n) || 0;
   return num.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -958,6 +1233,7 @@ window.showModal = function(title, body) {
   document.getElementById('modalOverlay').classList.add('show');
 };
 window.closeModal = function() {
+  waModalOpen = false;
   document.getElementById('modalOverlay').classList.remove('show');
 };
 

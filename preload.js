@@ -13,6 +13,9 @@ contextBridge.exposeInMainWorld('api', {
   getSettings:  ()   => ipcRenderer.invoke('settings-get-all'),
   saveSettings: (d)  => ipcRenderer.invoke('settings-save', d),
   getTemplate:  (n)  => ipcRenderer.invoke('templates-get', n),
+  importCustomersExcel: () => ipcRenderer.invoke('customers-import-excel'),
+  importMaterialsExcel: () => ipcRenderer.invoke('materials-import-excel'),
+  exportInvoicesExcel:  () => ipcRenderer.invoke('invoices-export-excel'),
 
   // Materials
   listMaterials:   ()  => ipcRenderer.invoke('materials-list'),
@@ -50,7 +53,15 @@ contextBridge.exposeInMainWorld('api', {
   // AI Review
   aiReviewInvoice: (id) => ipcRenderer.invoke('ai-review-invoice', id),
 
+  // WhatsApp
+  connectWhatsApp:      ()      => ipcRenderer.invoke('whatsapp-connect'),
+  getWhatsAppStatus:    ()      => ipcRenderer.invoke('whatsapp-get-status'),
+  getWhatsAppQr:        ()      => ipcRenderer.invoke('whatsapp-get-qr'),
+  checkWhatsAppNumber:  (phone) => ipcRenderer.invoke('whatsapp-check-number', phone),
+  sendInvoiceWhatsApp:  (id)    => ipcRenderer.invoke('whatsapp-send-invoice', id),
+
   // Events
   onConnectivityChange: (cb) => ipcRenderer.on('connectivity-change', (_, d) => cb(d)),
   onSyncComplete:       (cb) => ipcRenderer.on('sync-complete', (_, d) => cb(d)),
+  onWhatsAppStatus:     (cb) => ipcRenderer.on('whatsapp-status', (_, d) => cb(d)),
 });

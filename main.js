@@ -8,6 +8,42 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 
+let XLSX;
+
+let Client;
+let LocalAuth;
+let MessageMedia;
+let QRCode;
+try {
+  ({ Client, LocalAuth, MessageMedia } = require('whatsapp-web.js'));
+  QRCode = require('qrcode');
+} catch {
+  // WhatsApp dependencies are loaded only when installed.
+}
+
+function getXlsx() {
+  if (XLSX) return XLSX;
+  XLSX = require('xlsx');
+  return XLSX;
+}
+
+function normalizeHeader(key) {
+  return String(key || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function pickCell(row, aliases) {
+  const wanted = aliases.map(normalizeHeader);
+  for (const [k, v] of Object.entries(row || {})) {
+    if (wanted.includes(normalizeHeader(k))) return v;
+  }
+  return '';
+}
+
+function toNumber(value, fallback = 0) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 // ─── Paths ────────────────────────────────────────────────────────────────────
 const USER_DATA = app.getPath('userData');
 const DB_PATH   = path.join(USER_DATA, 'billing.db');
@@ -18,8 +54,23 @@ const SYNC_LOG  = path.join(USER_DATA, 'sync-log.json');
 const TEMPLATE_DIR = path.join(__dirname, 'src', 'templates');
 const INVOICE_TEMPLATE_PATH = path.join(TEMPLATE_DIR, 'invoice-template.json');
 const PDF_TEMPLATE_PATH = path.join(TEMPLATE_DIR, 'pdf-template.json');
+const WHATSAPP_AUTH_DIR = path.join(USER_DATA, 'whatsapp-auth');
+
+let mainWindow;
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  });
+}
 
 if (!fs.existsSync(PDF_DIR)) fs.mkdirSync(PDF_DIR, { recursive: true });
+if (!fs.existsSync(WHATSAPP_AUTH_DIR)) fs.mkdirSync(WHATSAPP_AUTH_DIR, { recursive: true });
 
 function readJsonTemplate(filePath, fallback) {
   try {
@@ -106,6 +157,14 @@ function getPdfTemplate() {
 
 // ─── SQLite Database ──────────────────────────────────────────────────────────
 let db;
+
+function ensureColumn(table, column, definition) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name);
+  if (!cols.includes(column)) {
+    db.prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`).run();
+  }
+}
+
 function initDB() {
   try {
     const Database = require('better-sqlite3');
@@ -138,6 +197,7 @@ function initDB() {
         invoice_no    TEXT UNIQUE NOT NULL,
         customer_id   INTEGER REFERENCES customers(id),
         customer_name TEXT NOT NULL,
+        customer_phone TEXT,
         date          TEXT NOT NULL,
         due_date      TEXT,
         subtotal      REAL NOT NULL DEFAULT 0,
@@ -145,6 +205,9 @@ function initDB() {
         discount      REAL NOT NULL DEFAULT 0,
         grand_total   REAL NOT NULL DEFAULT 0,
         status        TEXT NOT NULL DEFAULT 'unpaid',
+        whatsapp_status TEXT NOT NULL DEFAULT 'pending',
+        whatsapp_last_sent_at TEXT,
+        whatsapp_error TEXT,
         notes         TEXT,
         pdf_path      TEXT,
         drive_file_id TEXT,
@@ -186,6 +249,11 @@ function initDB() {
     seedSettings.run('anthropic_api_key', '');
     seedSettings.run('drive_folder_id', '');
 
+    ensureColumn('invoices', 'customer_phone', 'TEXT');
+    ensureColumn('invoices', 'whatsapp_status', "TEXT NOT NULL DEFAULT 'pending'");
+    ensureColumn('invoices', 'whatsapp_last_sent_at', 'TEXT');
+    ensureColumn('invoices', 'whatsapp_error', 'TEXT');
+
     console.log('✅ Database initialized at', DB_PATH);
     return true;
   } catch (err) {
@@ -195,7 +263,6 @@ function initDB() {
 }
 
 // ─── Window ───────────────────────────────────────────────────────────────────
-let mainWindow;
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -223,9 +290,17 @@ app.whenReady().then(() => {
   initDB();
   createWindow();
   startConnectivityWatcher();
+  initWhatsAppClient();
   app.on('activate', () => { if (!mainWindow) createWindow(); });
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+app.on('before-quit', async () => {
+  if (whatsappClient) {
+    try {
+      await whatsappClient.destroy();
+    } catch {}
+  }
+});
 
 // ─── IPC: Window Controls ─────────────────────────────────────────────────────
 ipcMain.on('win-minimize', () => mainWindow?.minimize());
@@ -256,6 +331,124 @@ ipcMain.handle('templates-get', (_, name) => {
   if (name === 'invoice') return getInvoiceTemplate();
   if (name === 'pdf') return getPdfTemplate();
   return null;
+});
+
+ipcMain.handle('customers-import-excel', async () => {
+  try {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: 'Import Customers from Excel',
+      filters: [{ name: 'Spreadsheet', extensions: ['xlsx', 'xls', 'csv'] }],
+      properties: ['openFile'],
+    });
+    if (canceled || !filePaths[0]) return { ok: false, cancelled: true };
+
+    const workbook = getXlsx().readFile(filePaths[0]);
+    const firstSheetName = workbook.SheetNames[0];
+    if (!firstSheetName) return { ok: false, error: 'No sheets found in file' };
+
+    const rows = getXlsx().utils.sheet_to_json(workbook.Sheets[firstSheetName], { defval: '' });
+    if (!rows.length) return { ok: false, error: 'No rows found in sheet' };
+
+    const insert = db.prepare(
+      'INSERT INTO customers (name,phone,email,address,gstin) VALUES (?,?,?,?,?)'
+    );
+
+    let imported = 0;
+    let skipped = 0;
+    const run = db.transaction(() => {
+      for (const row of rows) {
+        const name = String(pickCell(row, ['name', 'customer name'])).trim();
+        if (!name) {
+          skipped++;
+          continue;
+        }
+        const phone = String(pickCell(row, ['phone', 'mobile', 'contact'])).trim();
+        const email = String(pickCell(row, ['email', 'mail'])).trim();
+        const address = String(pickCell(row, ['address'])).trim();
+        const gstin = String(pickCell(row, ['gstin', 'gst'])).trim();
+        insert.run(name, phone, email, address, gstin);
+        imported++;
+      }
+    });
+    run();
+
+    return { ok: true, imported, skipped };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('materials-import-excel', async () => {
+  try {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: 'Import Materials from Excel',
+      filters: [{ name: 'Spreadsheet', extensions: ['xlsx', 'xls', 'csv'] }],
+      properties: ['openFile'],
+    });
+    if (canceled || !filePaths[0]) return { ok: false, cancelled: true };
+
+    const workbook = getXlsx().readFile(filePaths[0]);
+    const firstSheetName = workbook.SheetNames[0];
+    if (!firstSheetName) return { ok: false, error: 'No sheets found in file' };
+
+    const rows = getXlsx().utils.sheet_to_json(workbook.Sheets[firstSheetName], { defval: '' });
+    if (!rows.length) return { ok: false, error: 'No rows found in sheet' };
+
+    const insert = db.prepare(
+      'INSERT INTO materials (name,unit,price,tax_pct) VALUES (?,?,?,?)'
+    );
+
+    let imported = 0;
+    let skipped = 0;
+    const run = db.transaction(() => {
+      for (const row of rows) {
+        const name = String(pickCell(row, ['name', 'material', 'material name', 'item'])).trim();
+        if (!name) {
+          skipped++;
+          continue;
+        }
+        const unit = String(pickCell(row, ['unit', 'uom'])).trim() || 'pcs';
+        const price = toNumber(pickCell(row, ['price', 'rate', 'unit price']), 0);
+        const taxPct = toNumber(pickCell(row, ['tax', 'tax %', 'tax_pct', 'tax pct']), 0);
+        insert.run(name, unit, price, taxPct);
+        imported++;
+      }
+    });
+    run();
+
+    return { ok: true, imported, skipped };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('invoices-export-excel', async () => {
+  try {
+    const rows = db.prepare(
+      `SELECT invoice_no, customer_name, customer_phone, date, due_date,
+              subtotal, tax_total, discount, grand_total, status,
+              whatsapp_status, synced, created_at
+       FROM invoices
+       ORDER BY id DESC`
+    ).all();
+
+    const wb = getXlsx().utils.book_new();
+    const ws = getXlsx().utils.json_to_sheet(rows);
+    getXlsx().utils.book_append_sheet(wb, ws, 'Invoices');
+
+    const ts = new Date().toISOString().slice(0, 10);
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+      title: 'Export Invoices to Excel',
+      defaultPath: path.join(app.getPath('documents'), `billingpro-invoices-${ts}.xlsx`),
+      filters: [{ name: 'Excel Workbook', extensions: ['xlsx'] }],
+    });
+    if (canceled || !filePath) return { ok: false, cancelled: true };
+
+    getXlsx().writeFile(wb, filePath);
+    return { ok: true, path: filePath, count: rows.length };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
 });
 
 // ─── IPC: Materials ───────────────────────────────────────────────────────────
@@ -305,15 +498,37 @@ ipcMain.handle('customers-delete', (_, id) => {
 });
 
 // ─── IPC: Invoices ────────────────────────────────────────────────────────────
-function nextInvoiceNo() {
+function nextInvoiceNo(invoice = {}) {
   const prefix = db.prepare("SELECT value FROM settings WHERE key='invoice_prefix'")
     .get()?.value || 'INV';
-  const last = db.prepare(
-    "SELECT invoice_no FROM invoices ORDER BY id DESC LIMIT 1"
-  ).get();
-  if (!last) return `${prefix}-0001`;
-  const num = parseInt(last.invoice_no.split('-').pop() || '0', 10) + 1;
-  return `${prefix}-${String(num).padStart(4, '0')}`;
+
+  const slug = String(invoice.customer_name || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 12) || 'CUSTOMER';
+
+  const dateInput = String(invoice.date || '').trim();
+  const dateToken = /^\d{4}-\d{2}-\d{2}$/.test(dateInput)
+    ? dateInput.replace(/-/g, '')
+    : new Date().toISOString().slice(0, 10).replace(/-/g, '');
+
+  const base = `${prefix}-${slug}-${dateToken}`;
+  const rows = db.prepare(
+    "SELECT invoice_no FROM invoices WHERE invoice_no LIKE ?"
+  ).all(`${base}-%`);
+
+  let seq = 1;
+  if (rows.length) {
+    let maxSeq = 0;
+    for (const r of rows) {
+      const n = parseInt(String(r.invoice_no).split('-').pop() || '0', 10);
+      if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+    }
+    seq = maxSeq + 1;
+  }
+
+  return `${base}-${String(seq).padStart(2, '0')}`;
 }
 
 ipcMain.handle('invoices-list', () =>
@@ -339,27 +554,28 @@ ipcMain.handle('invoices-save', (_, data) => {
     let id = invoice.id;
     if (id) {
       db.prepare(`UPDATE invoices SET
-        customer_id=?,customer_name=?,date=?,due_date=?,subtotal=?,
-        tax_total=?,discount=?,grand_total=?,status=?,notes=?,synced=0
+        customer_id=?,customer_name=?,customer_phone=?,date=?,due_date=?,subtotal=?,
+        tax_total=?,discount=?,grand_total=?,status=?,notes=?,synced=0,
+        whatsapp_status='pending',whatsapp_error=NULL
         WHERE id=?`
       ).run(
-        invoice.customer_id, invoice.customer_name, invoice.date,
+        invoice.customer_id, invoice.customer_name, invoice.customer_phone, invoice.date,
         invoice.due_date, invoice.subtotal, invoice.tax_total,
         invoice.discount, invoice.grand_total, invoice.status,
         invoice.notes, id
       );
       db.prepare('DELETE FROM invoice_items WHERE invoice_id=?').run(id);
     } else {
-      invoice.invoice_no = nextInvoiceNo();
+      invoice.invoice_no = nextInvoiceNo(invoice);
       const info = db.prepare(`INSERT INTO invoices
-        (invoice_no,customer_id,customer_name,date,due_date,subtotal,
-         tax_total,discount,grand_total,status,notes)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)`
+        (invoice_no,customer_id,customer_name,customer_phone,date,due_date,subtotal,
+         tax_total,discount,grand_total,status,notes,whatsapp_status)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
       ).run(
-        invoice.invoice_no, invoice.customer_id, invoice.customer_name,
+        invoice.invoice_no, invoice.customer_id, invoice.customer_name, invoice.customer_phone,
         invoice.date, invoice.due_date, invoice.subtotal, invoice.tax_total,
         invoice.discount, invoice.grand_total, invoice.status || 'unpaid',
-        invoice.notes
+        invoice.notes, 'pending'
       );
       id = info.lastInsertRowid;
     }
@@ -396,6 +612,285 @@ ipcMain.handle('invoices-stats', () => {
   const unpaid  = db.prepare("SELECT COUNT(*) as c, SUM(grand_total) as s FROM invoices WHERE status='unpaid'").get();
   const recent  = db.prepare("SELECT * FROM invoices ORDER BY id DESC LIMIT 5").all();
   return { total, paid, unpaid, recent };
+});
+
+let whatsappClient = null;
+let whatsappState = 'idle';
+let whatsappReady = false;
+let whatsappInitStarted = false;
+let whatsappQrDataUrl = null;
+let whatsappLastError = null;
+
+function sendWhatsAppEvent(payload) {
+  mainWindow?.webContents.send('whatsapp-status', payload);
+}
+
+function normalizePhoneNumber(rawPhone) {
+  const digits = String(rawPhone || '').replace(/\D/g, '');
+  if (!digits) return null;
+  return digits.replace(/^00/, '');
+}
+
+function phoneCandidatesForWhatsApp(rawPhone) {
+  const normalized = normalizePhoneNumber(rawPhone);
+  if (!normalized) return [];
+
+  const candidates = [];
+
+  // India default: plain 10-digit numbers are treated as +91.
+  if (normalized.length === 10) {
+    candidates.push(`91${normalized}`);
+    candidates.push(normalized);
+  } else if (normalized.length === 11 && normalized.startsWith('0')) {
+    const local = normalized.slice(1);
+    if (local.length === 10) {
+      candidates.push(`91${local}`);
+      candidates.push(local);
+    }
+  } else if (normalized.length === 12 && normalized.startsWith('91')) {
+    candidates.push(normalized);
+    candidates.push(normalized.slice(2));
+  } else {
+    candidates.push(normalized);
+  }
+
+  return [...new Set(candidates.filter(Boolean))];
+}
+
+async function resolveWhatsAppContact(rawPhone) {
+  const candidates = phoneCandidatesForWhatsApp(rawPhone);
+  if (!candidates.length) {
+    return { ok: false, code: 'invalid_phone' };
+  }
+
+  for (const candidate of candidates) {
+    const waId = `${candidate}@c.us`;
+    try {
+      const exists = await whatsappClient.isRegisteredUser(waId);
+      if (exists) return { ok: true, exists: true, waId };
+    } catch {
+      // Continue trying fallback variants and getNumberId.
+    }
+
+    try {
+      const number = await whatsappClient.getNumberId(candidate);
+      if (number?._serialized) {
+        return { ok: true, exists: true, waId: number._serialized };
+      }
+    } catch {
+      // Continue to next candidate.
+    }
+  }
+
+  return { ok: true, exists: false };
+}
+
+function isNotOnWhatsAppError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return msg.includes('no lid for user') || msg.includes('not a whatsapp user');
+}
+
+function getInvoicePhone(inv) {
+  if (inv.customer_phone) return inv.customer_phone;
+  if (!inv.customer_id) return '';
+  return db.prepare('SELECT phone FROM customers WHERE id=?').get(inv.customer_id)?.phone || '';
+}
+
+async function ensureInvoicePdf(inv) {
+  if (inv.pdf_path && fs.existsSync(inv.pdf_path)) return inv.pdf_path;
+
+  const items = db.prepare('SELECT * FROM invoice_items WHERE invoice_id=?').all(inv.id);
+  const biz = Object.fromEntries(
+    db.prepare('SELECT key,value FROM settings').all().map(r => [r.key, r.value])
+  );
+  const pdfPath = path.join(PDF_DIR, `${inv.invoice_no}.pdf`);
+  await generatePDF(inv, items, biz, pdfPath);
+  db.prepare('UPDATE invoices SET pdf_path=?, synced=0 WHERE id=?').run(pdfPath, inv.id);
+  return pdfPath;
+}
+
+function getPreferredBrowserExecutable() {
+  const fromEnv = process.env.PUPPETEER_EXECUTABLE_PATH;
+  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+
+  const candidates = [
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  ];
+
+  return candidates.find(p => fs.existsSync(p));
+}
+
+function initWhatsAppClient() {
+  if (whatsappInitStarted || whatsappReady) return;
+
+  if (!Client || !LocalAuth || !QRCode) {
+    whatsappState = 'error';
+    whatsappLastError = 'Missing dependencies. Run npm install to install whatsapp-web.js and qrcode.';
+    sendWhatsAppEvent({ state: whatsappState, ready: whatsappReady, error: whatsappLastError });
+    return;
+  }
+
+  whatsappInitStarted = true;
+  whatsappState = 'initializing';
+  whatsappLastError = null;
+  sendWhatsAppEvent({ state: whatsappState, ready: whatsappReady, error: null });
+
+  const executablePath = getPreferredBrowserExecutable();
+
+  whatsappClient = new Client({
+    authStrategy: new LocalAuth({ dataPath: WHATSAPP_AUTH_DIR }),
+    puppeteer: {
+      headless: true,
+      args: ['--no-sandbox', '--disable-setuid-sandbox'],
+      ...(executablePath ? { executablePath } : {}),
+    },
+  });
+
+  whatsappClient.on('qr', async (qr) => {
+    whatsappState = 'qr';
+    whatsappReady = false;
+    whatsappLastError = null;
+    try {
+      whatsappQrDataUrl = await QRCode.toDataURL(qr);
+    } catch {
+      whatsappQrDataUrl = null;
+    }
+    sendWhatsAppEvent({ state: whatsappState, ready: whatsappReady, hasQr: Boolean(whatsappQrDataUrl) });
+  });
+
+  whatsappClient.on('authenticated', () => {
+    whatsappState = 'initializing';
+    whatsappLastError = null;
+    sendWhatsAppEvent({ state: whatsappState, ready: whatsappReady, error: null });
+  });
+
+  whatsappClient.on('ready', () => {
+    whatsappState = 'ready';
+    whatsappReady = true;
+    whatsappQrDataUrl = null;
+    whatsappLastError = null;
+    sendWhatsAppEvent({ state: whatsappState, ready: whatsappReady, error: null });
+  });
+
+  whatsappClient.on('auth_failure', (message) => {
+    whatsappState = 'error';
+    whatsappReady = false;
+    whatsappInitStarted = false;
+    whatsappLastError = message || 'WhatsApp authentication failed';
+    sendWhatsAppEvent({ state: whatsappState, ready: whatsappReady, error: whatsappLastError });
+  });
+
+  whatsappClient.on('disconnected', (reason) => {
+    whatsappState = 'disconnected';
+    whatsappReady = false;
+    whatsappInitStarted = false;
+    whatsappLastError = reason || 'Disconnected from WhatsApp';
+    sendWhatsAppEvent({ state: whatsappState, ready: whatsappReady, error: whatsappLastError });
+  });
+
+  whatsappClient.initialize().catch((err) => {
+    whatsappState = 'error';
+    whatsappReady = false;
+    whatsappInitStarted = false;
+    whatsappLastError = err.message;
+    sendWhatsAppEvent({ state: whatsappState, ready: whatsappReady, error: whatsappLastError });
+  });
+}
+
+ipcMain.handle('whatsapp-connect', async () => {
+  initWhatsAppClient();
+  return {
+    ok: true,
+    state: whatsappState,
+    ready: whatsappReady,
+    hasQr: Boolean(whatsappQrDataUrl),
+    error: whatsappLastError,
+  };
+});
+
+ipcMain.handle('whatsapp-get-status', () => ({
+  state: whatsappState,
+  ready: whatsappReady,
+  hasQr: Boolean(whatsappQrDataUrl),
+  error: whatsappLastError,
+}));
+
+ipcMain.handle('whatsapp-get-qr', () => ({
+  qrDataUrl: whatsappQrDataUrl,
+}));
+
+ipcMain.handle('whatsapp-check-number', async (_, phone) => {
+  if (!whatsappReady || !whatsappClient) {
+    return { ok: false, code: 'not_ready', exists: false };
+  }
+
+  try {
+    const resolved = await resolveWhatsAppContact(phone);
+    if (!resolved.ok) return { ok: false, code: resolved.code, exists: false };
+    return { ok: true, exists: resolved.exists };
+  } catch (err) {
+    if (isNotOnWhatsAppError(err)) {
+      return { ok: true, exists: false };
+    }
+    return { ok: false, code: 'check_failed', error: err.message, exists: false };
+  }
+});
+
+ipcMain.handle('whatsapp-send-invoice', async (_, invoiceId) => {
+  const inv = db.prepare('SELECT * FROM invoices WHERE id=?').get(invoiceId);
+  if (!inv) return { ok: false, code: 'not_found', error: 'Invoice not found' };
+
+  const rawPhone = getInvoicePhone(inv);
+  if (!rawPhone) {
+    db.prepare("UPDATE invoices SET whatsapp_status='failed', whatsapp_error=? WHERE id=?")
+      .run('Missing phone number', invoiceId);
+    return { ok: false, code: 'no_phone', error: 'Customer phone number is missing' };
+  }
+
+  if (!whatsappReady || !whatsappClient) {
+    return { ok: false, code: 'not_ready', error: 'WhatsApp is not connected yet' };
+  }
+
+  const candidates = phoneCandidatesForWhatsApp(rawPhone);
+  if (!candidates.length) {
+    db.prepare("UPDATE invoices SET whatsapp_status='failed', whatsapp_error=? WHERE id=?")
+      .run('Invalid phone number', invoiceId);
+    return { ok: false, code: 'invalid_phone', error: 'Invalid phone number' };
+  }
+
+  try {
+    const resolved = await resolveWhatsAppContact(rawPhone);
+    if (!resolved.exists) {
+      db.prepare("UPDATE invoices SET whatsapp_status='not_on_whatsapp', whatsapp_error=? WHERE id=?")
+        .run('Phone is not registered on WhatsApp', invoiceId);
+      return { ok: false, code: 'not_on_whatsapp', error: 'Customer is not using WhatsApp' };
+    }
+
+    const pdfPath = await ensureInvoicePdf(inv);
+    const media = MessageMedia.fromFilePath(pdfPath);
+    const businessName = db.prepare("SELECT value FROM settings WHERE key='business_name'").get()?.value || 'BillingPro';
+
+    await whatsappClient.sendMessage(resolved.waId, media, {
+      caption: `Invoice ${inv.invoice_no} from ${businessName}`,
+    });
+
+    db.prepare("UPDATE invoices SET whatsapp_status='sent', whatsapp_last_sent_at=datetime('now','localtime'), whatsapp_error=NULL WHERE id=?")
+      .run(invoiceId);
+
+    return { ok: true };
+  } catch (err) {
+    if (isNotOnWhatsAppError(err)) {
+      db.prepare("UPDATE invoices SET whatsapp_status='not_on_whatsapp', whatsapp_error=? WHERE id=?")
+        .run('Phone is not registered on WhatsApp', invoiceId);
+      return { ok: false, code: 'not_on_whatsapp', error: 'Customer is not using WhatsApp' };
+    }
+    db.prepare("UPDATE invoices SET whatsapp_status='failed', whatsapp_error=? WHERE id=?")
+      .run(err.message, invoiceId);
+    return { ok: false, code: 'send_failed', error: err.message };
+  }
 });
 
 // ─── IPC: PDF Generation ──────────────────────────────────────────────────────
@@ -690,6 +1185,19 @@ async function syncToDrive() {
   if (!fs.existsSync(TOKEN_PATH)) return { ok: false, reason: 'Not authorized' };
 
   const drive = google.drive({ version: 'v3', auth });
+  const isInvalidGrant = (err) => String(err?.message || '').toLowerCase().includes('invalid_grant');
+
+  // Fail fast for expired/revoked OAuth token so UI can prompt reconnect.
+  try {
+    await drive.about.get({ fields: 'user' });
+  } catch (err) {
+    if (isInvalidGrant(err)) {
+      if (fs.existsSync(TOKEN_PATH)) fs.unlinkSync(TOKEN_PATH);
+      return { ok: false, reason: 'Google Drive authorization expired. Please reconnect Drive.' };
+    }
+    return { ok: false, reason: err?.message || 'Drive authorization check failed' };
+  }
+
   const folderIdRow = db.prepare("SELECT value FROM settings WHERE key='drive_folder_id'").get();
   const folderId = folderIdRow?.value || 'root';
 
@@ -698,6 +1206,7 @@ async function syncToDrive() {
   ).all();
 
   let synced = 0, failed = 0, missing = 0, generated = 0;
+  const failures = [];
   const total = unsynced.length;
   for (const inv of unsynced) {
     try {
@@ -719,19 +1228,31 @@ async function syncToDrive() {
         missing++;
         continue;
       }
-      const fileStream = fs.createReadStream(pdfPath);
       const meta = { name: path.basename(pdfPath), parents: [folderId] };
 
       let res;
       if (inv.drive_file_id) {
-        res = await drive.files.update({
-          fileId: inv.drive_file_id,
-          media: { mimeType: 'application/pdf', body: fileStream },
-        });
+        try {
+          res = await drive.files.update({
+            fileId: inv.drive_file_id,
+            media: { mimeType: 'application/pdf', body: fs.createReadStream(pdfPath) },
+          });
+        } catch (updateErr) {
+          // Recovery path: old file ID may belong to another account or be deleted.
+          const msg = String(updateErr?.message || '').toLowerCase();
+          const recoverable = msg.includes('not found') || msg.includes('insufficient') || msg.includes('permission');
+          if (!recoverable) throw updateErr;
+
+          res = await drive.files.create({
+            requestBody: meta,
+            media: { mimeType: 'application/pdf', body: fs.createReadStream(pdfPath) },
+            fields: 'id',
+          });
+        }
       } else {
         res = await drive.files.create({
           requestBody: meta,
-          media: { mimeType: 'application/pdf', body: fileStream },
+          media: { mimeType: 'application/pdf', body: fs.createReadStream(pdfPath) },
           fields: 'id',
         });
       }
@@ -739,15 +1260,35 @@ async function syncToDrive() {
       db.prepare('UPDATE invoices SET synced=1, drive_file_id=? WHERE id=?')
         .run(res.data.id, inv.id);
       synced++;
-    } catch { failed++; }
+    } catch (err) {
+      if (isInvalidGrant(err)) {
+        if (fs.existsSync(TOKEN_PATH)) fs.unlinkSync(TOKEN_PATH);
+        return { ok: false, reason: 'Google Drive authorization expired. Please reconnect Drive.' };
+      }
+      failed++;
+      failures.push({
+        invoice_no: inv.invoice_no,
+        error: err?.message || 'Unknown Drive sync error',
+      });
+    }
   }
 
-  const log = { time: new Date().toISOString(), total, generated, synced, failed, missing };
+  const log = { time: new Date().toISOString(), total, generated, synced, failed, missing, failures };
   fs.writeFileSync(SYNC_LOG, JSON.stringify(log, null, 2));
   if (total === 0) {
     return { ok: true, total, generated, synced, failed, missing, reason: 'No pending invoice PDFs to sync' };
   }
-  return { ok: true, total, generated, synced, failed, missing };
+  return {
+    ok: true,
+    total,
+    generated,
+    synced,
+    failed,
+    missing,
+    failures,
+    firstError: failures[0]?.error,
+    firstErrorInvoice: failures[0]?.invoice_no,
+  };
 }
 
 ipcMain.handle('drive-get-auth-url', async () => {
@@ -756,6 +1297,7 @@ ipcMain.handle('drive-get-auth-url', async () => {
   const { auth } = driveAuth;
   const url = auth.generateAuthUrl({
     access_type: 'offline',
+    prompt: 'consent',
     scope: ['https://www.googleapis.com/auth/drive.file'],
   });
   return { ok: true, url };
@@ -809,6 +1351,10 @@ ipcMain.handle('drive-upload-credentials', async () => {
     }
 
     fs.writeFileSync(CREDS_PATH, JSON.stringify(parsed, null, 2));
+
+    // Credentials may belong to a different OAuth client; force re-auth cleanly.
+    if (fs.existsSync(TOKEN_PATH)) fs.unlinkSync(TOKEN_PATH);
+
     return { ok: true };
   } catch (e) {
     return { ok: false, error: `Credentials parse failed: ${e.message}` };
